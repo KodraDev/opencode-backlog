@@ -83,7 +83,7 @@ function projectKey(context: Plugin.Context): string {
 }
 
 function listOptions(input: Record<string, unknown>, activeByDefault = false): PageOptions {
-  for (const key of ["includeNotes", "activeOnly"]) {
+  for (const key of ["includeNotes", "activeOnly", "balanced"]) {
     if (input[key] !== undefined && typeof input[key] !== "boolean") throw new Error(`${key} must be a boolean`)
   }
   const category = optionalString(input, "category")
@@ -95,6 +95,7 @@ function listOptions(input: Record<string, unknown>, activeByDefault = false): P
     ...(category === undefined ? {} : { category }),
     ...(query === undefined ? {} : { query }),
     ...(input.includeNotes === undefined ? {} : { includeNotes: input.includeNotes as boolean }),
+    ...(input.balanced === undefined ? {} : { balanced: input.balanced as boolean }),
     activeOnly: input.activeOnly === undefined ? activeByDefault : input.activeOnly as boolean,
   }
 }

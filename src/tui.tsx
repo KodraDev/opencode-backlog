@@ -74,7 +74,7 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
   const controller = new AbortController()
   const [snapshot, { refetch }] = createResource(() => props.sessionID, async (sessionID): Promise<{ page?: BacklogPage; error?: string }> => {
     try {
-      return { page: await listBacklog(sessionAccess(props.context, sessionID), { activeOnly: true, limit: 8 }, controller.signal) }
+      return { page: await listBacklog(sessionAccess(props.context, sessionID), { activeOnly: true, balanced: true, limit: 8 }, controller.signal) }
     } catch (cause) {
       return { error: cause instanceof Error ? cause.message : String(cause) }
     }
@@ -131,14 +131,16 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
       <Show when={!error() && page()?.total === 0}>
         <text fg={theme().text.muted}>No pending tasks</text>
       </Show>
-      <For each={page()?.categories.filter((category) => page()?.items.some((item) => item.status === category.id)) ?? []}>
+      <For each={page()?.categories.filter((category) => (page()?.items.some((item) => item.status === category.id) ?? false) || (category.id !== "done" && category.id !== "cancelled" && (page()?.counts[category.id] ?? 0) > 0)) ?? []}>
         {(category) => {
           const items = createMemo(() => page()?.items.filter((item) => item.status === category.id) ?? [])
+          const count = () => page()?.counts[category.id] ?? items().length
+          const hidden = () => Math.max(0, count() - items().length)
           const color = () => categoryColor(props.context, category)
           return (
             <box>
               <text fg={color()}>
-                <b>{category.title}</b> ({page()?.counts[category.id] ?? 0})
+                <b>{category.title}</b> ({count()})
               </text>
               <For each={items()}>
                 {(item) => (
@@ -157,16 +159,16 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
                   </box>
                 )}
               </For>
+              <Show when={hidden() > 0}>
+                <box flexDirection="row" flexWrap="wrap" gap={1}>
+                  <text fg={theme().text.muted}>+{hidden()} more ·</text>
+                  <ActionControl context={props.context} label={props.showCommandHints === false ? "browse all" : "/session-tasks"} run={() => perform(browseBacklog)} />
+                </box>
+              </Show>
             </box>
           )
         }}
       </For>
-      <Show when={(page()?.total ?? 0) > 8}>
-        <box flexDirection="row" flexWrap="wrap" gap={1}>
-          <text fg={theme().text.muted}>+{(page()?.total ?? 0) - 8} pending ·</text>
-          <ActionControl context={props.context} label={props.showCommandHints === false ? "browse all" : "/session-tasks"} run={() => perform(browseBacklog)} />
-        </box>
-      </Show>
       <Show when={(page()?.counts.done ?? 0) > 0}>
         <box flexDirection="row" flexWrap="wrap" gap={1}>
           <text fg={categoryColor(props.context, page()?.categories.find(({ id }) => id === "done") ?? { id: "done", title: "Done" })}>

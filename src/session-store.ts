@@ -49,6 +49,8 @@ export interface PageOptions {
   limit?: number
   includeNotes?: boolean
   activeOnly?: boolean
+  /** Share the limit across categories (round-robin) instead of exhausting it in the first ones. */
+  balanced?: boolean
 }
 
 export interface BacklogPage {
@@ -502,11 +504,24 @@ export class SessionStore {
       const condition = where.join(" AND ")
       const total = this.db.query<{ count: number }, (string | number)[]>(`SELECT COUNT(*) AS count FROM tasks t WHERE ${condition}`).get(...params)?.count ?? 0
       const notes = options.includeNotes ? "substr(t.notes, 1, 512) AS notes" : "NULL AS notes"
-      const items = this.db.query<ItemRow, (string | number)[]>(`
-        SELECT t.id, t.title, ${notes}, t.status FROM tasks t
-        JOIN categories c ON c.board_id = t.board_id AND c.id = t.status
-        WHERE ${condition} ORDER BY c.position, t.position LIMIT ? OFFSET ?
-      `).all(...params, limit, offset).map(itemFromRow)
+      // Balanced pages rank tasks inside each category first, so a short limit cannot
+      // starve the categories that come last.
+      const items = options.balanced
+        ? this.db.query<ItemRow, (string | number)[]>(`
+            WITH ranked AS (
+              SELECT t.id, t.title, ${notes}, t.status, c.position AS category_position,
+                ROW_NUMBER() OVER (PARTITION BY t.status ORDER BY t.position) AS rank
+              FROM tasks t
+              JOIN categories c ON c.board_id = t.board_id AND c.id = t.status
+              WHERE ${condition}
+            )
+            SELECT id, title, notes, status FROM ranked ORDER BY rank, category_position LIMIT ? OFFSET ?
+          `).all(...params, limit, offset).map(itemFromRow)
+        : this.db.query<ItemRow, (string | number)[]>(`
+            SELECT t.id, t.title, ${notes}, t.status FROM tasks t
+            JOIN categories c ON c.board_id = t.board_id AND c.id = t.status
+            WHERE ${condition} ORDER BY c.position, t.position LIMIT ? OFFSET ?
+          `).all(...params, limit, offset).map(itemFromRow)
       return { boardID, mode, revision: session?.revision ?? 0, categories, counts, items, total, offset, limit }
     })()
   }

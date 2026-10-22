@@ -31,7 +31,7 @@ export const SessionBacklog = Rpc.define({
           sessionID: session, category: { type: "string", minLength: 1, maxLength: 160 },
           historyBoardID: board,
           query: { type: "string", maxLength: 240 }, offset, limit: page,
-          includeNotes: { type: "boolean" }, activeOnly: { type: "boolean" },
+          includeNotes: { type: "boolean" }, activeOnly: { type: "boolean" }, balanced: { type: "boolean" },
         },
         required: ["sessionID"], additionalProperties: false,
       },
