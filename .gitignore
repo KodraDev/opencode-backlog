@@ -2,6 +2,7 @@ node_modules/
 dist/
 .test-dist/
 .pre-commit-config.yaml
+.playwright-mcp/
 *.tgz
 BACKLOG.json
 *.sqlite
