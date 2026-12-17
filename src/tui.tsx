@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import { Plugin } from "@opencode/plugin/tui"
 import type { PanelInput } from "@opencode/plugin/tui/context"
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, onMount, Show, untrack } from "solid-js"
 import {
   addCategory,
   CATEGORY_COLORS,
@@ -21,13 +21,44 @@ import {
   type CategoryIcon,
   type Status,
 } from "./backlog.js"
-import { cleanStorage, listBacklog, listSessions, readBacklog, readSettings, readStorage, saveSettings, sessionAccess, updateBacklog, type BacklogAccess, type SettingsAccess } from "./ui-client.js"
+import { cleanStorage, exportBacklog, listBacklog, listSessions, readBacklog, readSettings, readStorage, saveSettings, sessionAccess, updateBacklog, type BacklogAccess, type SettingsAccess } from "./ui-client.js"
 import { SessionBacklog } from "./session-rpc.js"
 import type { BacklogPage } from "./session-store.js"
 import { LIGHTWEIGHT_NOTES_MAX, parseLightweightNotes, parseRetentionDays, type BacklogSettings, type SettingsScope, type TaskDetail } from "./settings.js"
 
 const pinned = new WeakMap<Plugin.Context, BacklogAccess>()
 const BACKLOG_PANEL = "kodradev.backlog.tasks"
+// Mirrors the host's SESSION_PANEL_SPLIT_MIN_WIDTH (preferred session width 64 + minimum pane width 44).
+const PANEL_SPLIT_MIN_WIDTH = 108
+const FALLBACK_REFRESH_MS = 120_000
+const RETRY_MIN_MS = 2_000
+const RETRY_MAX_MS = 30_000
+const PREVIEW_LIMIT_DEFAULT = 8
+const PREVIEW_LIMIT_MAX = 50
+
+// Per-terminal display preferences, persisted by the TUI and synced across its instances.
+interface Preferences {
+  previewLimit: number
+  collapsed: string[]
+}
+let preferences: Preferences | undefined
+let updatePreferences: ((mutation: (draft: Preferences) => void) => Promise<void>) | undefined
+
+function previewLimit(): number {
+  const value = preferences?.previewLimit
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= PREVIEW_LIMIT_MAX ? value : PREVIEW_LIMIT_DEFAULT
+}
+
+function isCollapsed(categoryID: string): boolean {
+  return preferences?.collapsed?.includes(categoryID) ?? false
+}
+
+function toggleCollapsed(categoryID: string): void {
+  void updatePreferences?.((draft) => {
+    const collapsed = Array.isArray(draft.collapsed) ? draft.collapsed : []
+    draft.collapsed = collapsed.includes(categoryID) ? collapsed.filter((id) => id !== categoryID) : [...collapsed, categoryID]
+  }).catch((error) => console.warn("Could not save backlog display preferences", error))
+}
 
 function pinContext(context: Plugin.Context, access: BacklogAccess): Plugin.Context {
   // Keep live theme/location getters while capturing only the backlog access.
@@ -72,21 +103,35 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
   const theme = () => props.context.theme
   const client = props.context.client.rpc(SessionBacklog)
   const controller = new AbortController()
-  const [snapshot, { refetch }] = createResource(() => props.sessionID, async (sessionID): Promise<{ page?: BacklogPage; error?: string }> => {
-    try {
-      return { page: await listBacklog(sessionAccess(props.context, sessionID), { activeOnly: true, balanced: true, limit: 8 }, controller.signal) }
-    } catch (cause) {
-      return { error: cause instanceof Error ? cause.message : String(cause) }
-    }
-  })
+  const [snapshot, { refetch }] = createResource(
+    () => ({ sessionID: props.sessionID, limit: previewLimit() }),
+    async ({ sessionID, limit }): Promise<{ page?: BacklogPage; error?: string }> => {
+      try {
+        return { page: await listBacklog(sessionAccess(props.context, sessionID), { activeOnly: true, balanced: true, limit }, controller.signal) }
+      } catch (cause) {
+        return { error: cause instanceof Error ? cause.message : String(cause) }
+      }
+    },
+  )
   const page = () => snapshot()?.page
   const unsubscribe = client.events.on("updated", (event) => {
     if (event.data.sessionID === props.sessionID || event.data.boardID === snapshot.latest?.page?.boardID) void refetch()
   }, { signal: controller.signal })
   const unsubscribeSettings = client.events.on("settingsUpdated", () => { void refetch() }, { signal: controller.signal })
   const unsubscribeStorage = client.events.on("storageUpdated", () => { void refetch() }, { signal: controller.signal })
-  const timer = setInterval(() => { void refetch() }, 15_000)
-  onCleanup(() => { clearInterval(timer); controller.abort(); unsubscribe(); unsubscribeSettings(); unsubscribeStorage() })
+  // Server events drive updates; this slow fallback only covers events missed during a reconnect.
+  const timer = setInterval(() => { void refetch() }, FALLBACK_REFRESH_MS)
+  // A session that is not synchronized yet fails the first load. Retry with backoff instead of
+  // waiting for the fallback refresh.
+  let retryDelay = RETRY_MIN_MS
+  let retryTimer: ReturnType<typeof setTimeout> | undefined
+  createEffect(() => {
+    clearTimeout(retryTimer)
+    if (!snapshot()?.error) { retryDelay = RETRY_MIN_MS; return }
+    retryTimer = setTimeout(() => { void refetch() }, retryDelay)
+    retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS)
+  })
+  onCleanup(() => { clearInterval(timer); clearTimeout(retryTimer); controller.abort(); unsubscribe(); unsubscribeSettings(); unsubscribeStorage() })
   const error = () => snapshot()?.error
   const open = async (item: BacklogItem) => {
     try {
@@ -94,7 +139,7 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
       const backlog = await readBacklog(access)
       const current = backlog.items.find((candidate) => candidate.id === item.id)
       if (!current) throw new Error("This task no longer exists")
-      showTaskDetails(pinContext(props.context, access), current, backlog.categories)
+      showTaskDetails(pinContext(props.context, access), current, backlog.categories, access.snapshot?.updatedAt?.[current.id])
     } catch (cause) {
       props.context.ui.toast.show({ message: cause instanceof Error ? cause.message : String(cause), variant: "error" })
     }
@@ -109,8 +154,8 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
 
   return (
     <box paddingTop={1} paddingBottom={1} gap={1}>
-      <box flexDirection="row" justifyContent="space-between" gap={1}>
-        <text fg={theme().text.base}><b>Backlog</b></text>
+      <box flexDirection="row" flexWrap="wrap" justifyContent="space-between" gap={1}>
+        <text fg={theme().text.base} flexShrink={0} wrapMode="none"><b>Backlog</b></text>
         <ActionControl context={props.context} label="Settings" run={() => perform(manageSettings)} />
       </box>
       <box flexDirection="row" flexWrap="wrap" gap={2}>
@@ -126,7 +171,12 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
       </Show>
       <Show when={snapshot.loading && !page()}><text fg={theme().text.muted}>Loading tasks…</text></Show>
       <Show when={error()}>
-        {(message) => <text fg={theme().text.feedback.error.base}>{message()}</text>}
+        {(message) => (
+          <box flexDirection="row" flexWrap="wrap" gap={1}>
+            <text fg={theme().text.feedback.error.base} wrapMode="word">{message()}</text>
+            <ActionControl context={props.context} label="Retry" run={() => { void refetch() }} />
+          </box>
+        )}
       </Show>
       <Show when={!error() && page()?.total === 0}>
         <text fg={theme().text.muted}>No pending tasks</text>
@@ -137,12 +187,13 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
           const count = () => page()?.counts[category.id] ?? items().length
           const hidden = () => Math.max(0, count() - items().length)
           const color = () => categoryColor(props.context, category)
+          const collapsed = () => isCollapsed(category.id)
           return (
             <box>
-              <text fg={color()}>
-                <b>{category.title}</b> ({count()})
+              <text fg={color()} onMouseUp={() => toggleCollapsed(category.id)}>
+                {collapsed() ? "▸" : "▾"} <b>{category.title}</b> ({count()})
               </text>
-              <For each={items()}>
+              <For each={collapsed() ? [] : items()}>
                 {(item) => (
                   <box
                     flexDirection="row"
@@ -159,7 +210,7 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
                   </box>
                 )}
               </For>
-              <Show when={hidden() > 0}>
+              <Show when={!collapsed() && hidden() > 0}>
                 <box flexDirection="row" flexWrap="wrap" gap={1}>
                   <text fg={theme().text.muted}>+{hidden()} more ·</text>
                   <ActionControl context={props.context} label={props.showCommandHints === false ? "browse all" : "/session-tasks"} run={() => perform(browseBacklog)} />
@@ -182,9 +233,12 @@ function BacklogView(props: { context: Plugin.Context; sessionID: string; showCo
 }
 
 function BacklogPanel(props: { context: Plugin.Context; panel: PanelInput }) {
+  // The host forces fullscreen below its split width and ignores toggleFullscreen there.
+  // In fullscreen, panel.width is the whole session area, so it tells whether a split fits.
+  const canToggle = () => props.panel.presentation === "panel" || props.panel.width >= PANEL_SPLIT_MIN_WIDTH
   props.context.keymap.layer(() => ({
     commands: [
-      { bind: "f", title: "Toggle backlog fullscreen", group: "Backlog", run: props.panel.toggleFullscreen },
+      { bind: "f", title: "Toggle backlog fullscreen", group: "Backlog", enabled: canToggle, run: props.panel.toggleFullscreen },
       { bind: "b", title: "Browse backlog tasks", group: "Backlog", run: () => props.context.keymap.dispatch("kodradev.backlog.browse") },
       { bind: "n", title: "Add backlog task", group: "Backlog", run: () => props.context.keymap.dispatch("kodradev.backlog.add") },
       { bind: "r", title: "Reorder backlog task", group: "Backlog", run: () => props.context.keymap.dispatch("kodradev.backlog.reorder") },
@@ -193,21 +247,30 @@ function BacklogPanel(props: { context: Plugin.Context; panel: PanelInput }) {
 
   return (
     <box height="100%" minHeight={0} padding={1} gap={1}>
-      <box flexDirection="row" justifyContent="flex-end" gap={2} flexShrink={0}>
-        <ActionControl context={props.context} label={props.panel.presentation === "fullscreen" ? "Restore" : "Fullscreen"} run={props.panel.toggleFullscreen} />
-      </box>
+      <Show when={canToggle()}>
+        <box flexDirection="row" justifyContent="flex-end" gap={2} flexShrink={0}>
+          <ActionControl context={props.context} label={props.panel.presentation === "fullscreen" ? "Restore" : "Fullscreen"} run={props.panel.toggleFullscreen} />
+        </box>
+      </Show>
       <scrollbox flexGrow={1} minHeight={0} horizontalScrollbarOptions={{ visible: false }}>
         <BacklogView context={props.context} sessionID={props.panel.sessionID} showCommandHints={false} />
       </scrollbox>
       <text fg={props.context.theme.text.muted} wrapMode="word" flexShrink={0}>
-        n add · b browse · r reorder · f fullscreen
+        {canToggle() ? "n add · b browse · r reorder · f fullscreen" : "n add · b browse · r reorder"}
       </text>
     </box>
   )
 }
 
-function taskDetails(item: BacklogItem, categories: readonly Category[]): string {
-  return [`Category: ${categoryTitle(categories, item.status)}`, `ID: ${item.id}`, "", item.notes ?? "No notes"].join("\n")
+function updatedLabel(updatedAt: number | undefined): string | undefined {
+  // Rows from before per-task timestamps report 0; there is nothing meaningful to show.
+  if (!updatedAt) return undefined
+  return `Updated: ${new Date(updatedAt).toLocaleString()}`
+}
+
+function taskDetails(item: BacklogItem, categories: readonly Category[], updatedAt?: number): string {
+  const updated = updatedLabel(updatedAt)
+  return [`Category: ${categoryTitle(categories, item.status)}`, `ID: ${item.id}`, ...(updated ? [updated] : []), "", item.notes ?? "No notes"].join("\n")
 }
 
 function ActionControl(props: {
@@ -235,7 +298,7 @@ function ActionControl(props: {
   )
 }
 
-function TaskDetailsDialog(props: { context: Plugin.Context; item: BacklogItem; categories: readonly Category[] }) {
+function TaskDetailsDialog(props: { context: Plugin.Context; item: BacklogItem; categories: readonly Category[]; updatedAt?: number | undefined }) {
   const category = () => props.categories.find(({ id }) => id === props.item.status) ?? { id: props.item.status, title: props.item.status }
   const run = (operation: () => Promise<void>) => {
     props.context.ui.dialog.clear()
@@ -277,6 +340,9 @@ function TaskDetailsDialog(props: { context: Plugin.Context; item: BacklogItem; 
       <text fg={props.context.theme.text.muted} wrapMode="word">
         ID: {props.item.id}
       </text>
+      <Show when={updatedLabel(props.updatedAt)}>
+        {(label) => <text fg={props.context.theme.text.muted} wrapMode="word">{label()}</text>}
+      </Show>
       <text fg={props.context.theme.text.base} wrapMode="word">
         {props.item.notes ?? "No notes"}
       </text>
@@ -290,12 +356,12 @@ function TaskDetailsDialog(props: { context: Plugin.Context; item: BacklogItem; 
   )
 }
 
-function showTaskDetails(context: Plugin.Context, item: BacklogItem, categories: readonly Category[]): void {
-  context.ui.dialog.show(() => <TaskDetailsDialog context={context} item={item} categories={categories} />)
+function showTaskDetails(context: Plugin.Context, item: BacklogItem, categories: readonly Category[], updatedAt?: number): void {
+  context.ui.dialog.show(() => <TaskDetailsDialog context={context} item={item} categories={categories} updatedAt={updatedAt} />)
 }
 
 async function browseBacklog(context: Plugin.Context): Promise<void> {
-  return browseBacklogWithState(context, () => {})
+  return browseBacklogWithState(context)
 }
 
 function backlogLocation(context: Plugin.Context): { directory: string; path: BacklogAccess } {
@@ -374,6 +440,11 @@ async function changeTaskStatus(context: Plugin.Context, item: BacklogItem): Pro
   context.ui.toast.show({ message: `Moved "${item.title}" to ${categoryTitle(backlog.categories, status)}.`, variant: "success" })
 }
 
+async function refreshTask(path: BacklogAccess, id: string): Promise<void> {
+  const backlog = await readBacklog(path)
+  if (!backlog.items.some((candidate) => candidate.id === id)) throw new Error("This task no longer exists. Refresh the list.")
+}
+
 async function editBacklogItem(context: Plugin.Context, item: BacklogItem): Promise<void> {
   const title = await context.ui.dialog.prompt({
     title: "Edit backlog task",
@@ -391,6 +462,8 @@ async function editBacklogItem(context: Plugin.Context, item: BacklogItem): Prom
   if (notes === undefined) return
 
   const { path } = backlogLocation(context)
+  // Prompts can stay open while the agent edits the backlog; write against fresh data.
+  await refreshTask(path, item.id)
   await updateBacklog(path, (current) => ({
     ...current,
     items: current.items.map((candidate) => {
@@ -415,6 +488,7 @@ async function removeBacklogItem(context: Plugin.Context, item: BacklogItem): Pr
   if (!confirmed) return
 
   const { path } = backlogLocation(context)
+  await refreshTask(path, item.id)
   await updateBacklog(path, (current) => ({
     ...current,
     items: current.items.filter((candidate) => candidate.id !== item.id),
@@ -644,11 +718,11 @@ async function manageBacklogCategories(context: Plugin.Context): Promise<void> {
 }
 
 async function moveBacklogItem(context: Plugin.Context): Promise<void> {
-  return browseBacklogWithState(context, () => {}, () => "status")
+  return browseBacklogWithState(context, "status")
 }
 
 async function reorderBacklogItem(context: Plugin.Context): Promise<void> {
-  return browseBacklogWithState(context, () => {}, () => "reorder")
+  return browseBacklogWithState(context, "reorder")
 }
 
 async function reorderTask(context: Plugin.Context, item: BacklogItem): Promise<void> {
@@ -688,50 +762,100 @@ async function reorderTask(context: Plugin.Context, item: BacklogItem): Promise<
   }
 }
 
+type BrowseRequest = { action: "add" | "purge" | "search" } | { action: BrowseAction; id: string }
+
 async function browseBacklogWithState(
   context: Plugin.Context,
-  setOpen: (open: boolean) => void,
-  action: () => BrowseAction = () => "details",
+  action: BrowseAction = "details",
   readonly = false,
 ): Promise<void> {
   const { path } = backlogLocation(context)
   const captured = pinContext(context, path)
   let offset = 0
+  let query = ""
   const next = `next:${randomUUID()}`
   const previous = `previous:${randomUUID()}`
+  const clear = `clear:${randomUUID()}`
+  const navigation = new Set([next, previous, clear])
   while (true) {
-    const page = await listBacklog(path, { offset, limit: 20 })
+    const page = await listBacklog(path, { offset, limit: 20, ...(query ? { query } : {}) })
     if (page.total === 0) {
-      await context.ui.dialog.alert({ title: "Backlog", message: "No tasks" })
-      return
+      await context.ui.dialog.alert({ title: "Backlog", message: query ? `No tasks match "${query}"` : "No tasks" })
+      if (!query) return
+      query = ""
+      offset = 0
+      continue
     }
     if (offset >= page.total) { offset = Math.floor((page.total - 1) / 20) * 20; continue }
-    setOpen(!readonly)
-    const id = await context.ui.dialog.select({
-      title: `${readonly ? "Backlog history" : "Backlog"} · ${offset + 1}–${offset + page.items.length} of ${page.total}`,
-      placeholder: "Select a task",
+    // Footer actions belong to this dialog only. Modifier bindings keep the
+    // search field usable, and the request is consumed once per dialog.
+    let request: BrowseRequest | undefined
+    const finish = (value: BrowseRequest) => {
+      request = value
+      context.ui.dialog.clear()
+    }
+    const onTask = (taskAction: BrowseAction) => (value: string) => {
+      if (navigation.has(value)) return
+      finish({ action: taskAction, id: value })
+    }
+    const searchAction = { bind: "ctrl+f", title: "search all", selection: "none" as const, onTrigger: () => finish({ action: "search" }) }
+    const selected = await context.ui.dialog.select<string>({
+      title: `${readonly ? "Backlog history" : "Backlog"}${query ? ` · "${query}"` : ""} · ${offset + 1}–${offset + page.items.length} of ${page.total}`,
+      placeholder: "Filter this page · ctrl+f searches notes and all pages",
       options: [
-        ...page.items.map((item) => ({ title: item.title, value: item.id, category: categoryTitle(page.categories, item.status) })),
+        ...page.items.map((item) => {
+          const updated = page.updatedAt?.[item.id]
+          return {
+            title: item.title, value: item.id, category: categoryTitle(page.categories, item.status),
+            ...(updated ? { footer: new Date(updated).toLocaleDateString() } : {}),
+          }
+        }),
+        ...(query ? [{ title: "Clear search", value: clear }] : []),
         ...(offset > 0 ? [{ title: "Previous page", value: previous }] : []),
         ...(offset + page.items.length < page.total ? [{ title: "Next page", value: next }] : []),
       ],
-    }).finally(() => setOpen(false))
+      // No custom `search`: the host lists its results flat, which would drop the
+      // grouping by category. The built-in filter keeps the groups; ctrl+f covers
+      // notes and IDs through the server.
+      actions: readonly ? [searchAction] : [
+          searchAction,
+          { bind: "ctrl+a", title: "new", selection: "none" as const, onTrigger: () => finish({ action: "add" }) },
+          { bind: "ctrl+s", title: "status", onTrigger: onTask("status") },
+          { bind: "ctrl+r", title: "reorder", onTrigger: onTask("reorder") },
+          { bind: "ctrl+e", title: "edit", onTrigger: onTask("edit") },
+          { bind: "ctrl+d", title: "delete", onTrigger: onTask("delete") },
+          { bind: "ctrl+x", title: "purge", side: "right" as const, selection: "none" as const, onTrigger: () => finish({ action: "purge" }) },
+        ],
+    })
+    const chosen: BrowseRequest | undefined = request
+    if (chosen?.action === "search") {
+      const value = await context.ui.dialog.prompt({
+        title: "Search backlog", placeholder: "Title, notes, or ID", value: query,
+        description: "Searches every task in this backlog. Leave empty to show all tasks.",
+      })
+      if (value !== undefined) { query = value.trim().slice(0, 240); offset = 0 }
+      continue
+    }
+    if (chosen && !("id" in chosen)) return chosen.action === "add" ? addBacklogItem(captured) : purgeBacklogCategory(captured)
+    const id = chosen ? chosen.id : selected
     if (!id) return
+    if (id === clear) { query = ""; offset = 0; continue }
     if (id === next) { offset += 20; continue }
     if (id === previous) { offset = Math.max(0, offset - 20); continue }
     const backlog = await readBacklog(path)
     const item = backlog.items.find((candidate) => candidate.id === id)
     if (!item) throw new Error("This task no longer exists. Refresh the list.")
+    const updatedAt = path.snapshot?.updatedAt?.[item.id]
     if (readonly) {
-      await context.ui.dialog.alert({ title: item.title, message: taskDetails(item, backlog.categories) })
+      await context.ui.dialog.alert({ title: item.title, message: taskDetails(item, backlog.categories, updatedAt) })
       continue
     }
-    const selectedAction = action()
+    const selectedAction = chosen ? chosen.action : action
     if (selectedAction === "status") return changeTaskStatus(captured, item)
     if (selectedAction === "reorder") return reorderTask(captured, item)
     if (selectedAction === "edit") return editBacklogItem(captured, item)
     if (selectedAction === "delete") return removeBacklogItem(captured, item)
-    showTaskDetails(captured, item, backlog.categories)
+    showTaskDetails(captured, item, backlog.categories, updatedAt)
     return
   }
 }
@@ -765,7 +889,7 @@ async function browseSessions(context: Plugin.Context): Promise<void> {
     if (!session) return
     const access = sessionAccess(context, path.sessionID, path.directory)
     access.historyBoardID = session.boardID
-    await browseBacklogWithState(pinContext(context, access), () => {}, () => "details", true)
+    await browseBacklogWithState(pinContext(context, access), "details", true)
   }
 }
 
@@ -917,6 +1041,40 @@ async function manageStorage(context: Plugin.Context, access: SettingsAccess, in
   }
 }
 
+async function choosePreviewLimit(context: Plugin.Context): Promise<void> {
+  let value = String(previewLimit())
+  while (true) {
+    const input = await context.ui.dialog.prompt({
+      title: "Sidebar preview",
+      description: `Pending tasks shown in the sidebar and subagent panel: 1–${PREVIEW_LIMIT_MAX}. Stored for this terminal only.`,
+      placeholder: String(PREVIEW_LIMIT_DEFAULT),
+      value,
+    })
+    if (input === undefined) return
+    value = input.trim()
+    const limit = Number(value)
+    if (!/^\d+$/.test(value) || limit < 1 || limit > PREVIEW_LIMIT_MAX) {
+      context.ui.toast.show({ message: `Enter a whole number from 1 to ${PREVIEW_LIMIT_MAX}.`, variant: "error" })
+      continue
+    }
+    if (!updatePreferences) throw new Error("Backlog preferences are not available")
+    await updatePreferences((draft) => { draft.previewLimit = limit })
+    context.ui.toast.show({ message: `Sidebar shows up to ${limit} pending tasks.`, variant: "success" })
+    return
+  }
+}
+
+async function exportSelectedBacklog(context: Plugin.Context): Promise<void> {
+  const { path } = backlogLocation(context)
+  const result = await exportBacklog(path)
+  context.ui.toast.show({
+    title: "Backlog exported",
+    message: `${result.tasks} ${result.tasks === 1 ? "task" : "tasks"} → ${context.ui.format.path(result.path)}`,
+    variant: "success",
+    duration: 8000,
+  })
+}
+
 async function manageSettings(context: Plugin.Context): Promise<void> {
   const access = settingsLocation(context)
   let scope: SettingsScope = "project"
@@ -926,7 +1084,7 @@ async function manageSettings(context: Plugin.Context): Promise<void> {
     const current = level.settings
     const scopeName = scope === "global" ? "Global" : "Project"
     const inheritance = level.override ? "Customized here" : scope === "global" ? "Using configured defaults" : "Inherited from global"
-    const choice = await context.ui.dialog.select<"scope" | "detail" | "retention" | "defaultScope" | "storage" | "reset">({
+    const choice = await context.ui.dialog.select<"scope" | "detail" | "retention" | "defaultScope" | "preview" | "storage" | "reset">({
       title: `Backlog Settings · ${scope === "global" ? "Global · all projects" : "Project · this project"}`,
       placeholder: scope === "global"
         ? "Defaults for every project unless a project overrides them"
@@ -940,6 +1098,7 @@ async function manageSettings(context: Plugin.Context): Promise<void> {
         { title: `Task detail · ${current.taskDetail === "lightweight" ? "Lightweight" : "Detailed"}`, value: "detail", description: level.override ? "Customized here" : "Inherited" },
         { title: `Retention · ${current.retentionDays === 0 ? "Disabled" : `${current.retentionDays} days`}`, value: "retention", description: level.override ? "Customized here" : "Inherited" },
         { title: `Default scope · ${current.defaultMode === "session" ? "Session" : "Project"}`, value: "defaultScope", description: level.override ? "Customized here" : "Inherited" },
+        { title: `Sidebar preview · ${previewLimit()} tasks`, value: "preview", description: "Pending tasks shown in the sidebar and panel · this terminal only" },
         { title: "Storage · database size and cleanup", value: "storage", description: "Inspect disk usage; manually clean finished tasks older than 24 hours" },
         {
           title: scope === "global" ? "Reset global to configured defaults" : "Reset project to inherit global",
@@ -951,6 +1110,7 @@ async function manageSettings(context: Plugin.Context): Promise<void> {
     if (!choice) return
     if (choice === "scope") { scope = scope === "global" ? "project" : "global"; continue }
     if (choice === "storage") { await manageStorage(context, access, scope); continue }
+    if (choice === "preview") { await choosePreviewLimit(context); continue }
     let next: BacklogSettings | null = { ...current }
     if (choice === "detail") {
       const detail = await chooseTaskDetail(context, current.taskDetail)
@@ -1002,37 +1162,35 @@ async function manageSettings(context: Plugin.Context): Promise<void> {
 }
 
 function Commands(props: { context: Plugin.Context }) {
-  const [browseOpen, setBrowseOpen] = createSignal(false)
-  const [browseAction, setBrowseAction] = createSignal<BrowseAction>("details")
-  const [browseContext, setBrowseContext] = createSignal<Plugin.Context>()
   const subagentSession = createMemo(() => {
     const route = props.context.ui.router.current()
     if (route.type !== "session") return undefined
     const session = props.context.data.session.get(route.sessionID)
     return session?.parentID && session.location.directory ? route.sessionID : undefined
   })
-  // Child sessions have no composer. Keep the panel mounted without relying on
-  // a slash command, including when the host closes or replaces the panel.
-  createEffect(() => {
-    const sessionID = subagentSession()
-    const panel = props.context.ui.panel.current()
+  // Child sessions have no composer, so open the panel when entering one. Do not
+  // reopen it whenever the host closes it: the host closes panels to show a
+  // terminal, and reopening would immediately deselect that terminal again.
+  // The palette command below restores a closed panel.
+  createEffect(on(subagentSession, (sessionID) => {
+    const panel = untrack(() => props.context.ui.panel.current())
     if (sessionID) {
       if (panel?.name !== BACKLOG_PANEL || panel.sessionID !== sessionID) props.context.ui.panel.open(BACKLOG_PANEL)
       return
     }
     if (panel?.name === BACKLOG_PANEL) props.context.ui.panel.close()
-  })
+  }))
   onCleanup(() => {
     if (props.context.ui.panel.current()?.name === BACKLOG_PANEL) {
       props.context.ui.panel.close()
     }
   })
 
-  const run = async (operation: (context: Plugin.Context) => Promise<void>, source = props.context) => {
+  const run = async (operation: (context: Plugin.Context) => Promise<void>) => {
     try {
-      const { path } = backlogLocation(source)
+      const { path } = backlogLocation(props.context)
       await readBacklog(path)
-      await operation(pinContext(source, path))
+      await operation(pinContext(props.context, path))
     } catch (cause) {
       props.context.ui.toast.show({
         message: cause instanceof Error ? cause.message : String(cause),
@@ -1051,13 +1209,16 @@ function Commands(props: { context: Plugin.Context }) {
         group: "Backlog",
         palette: true,
         slash: { name: "session-tasks" },
-        run: () => {
-          setBrowseAction("details")
-          return run((context) => {
-            setBrowseContext(context)
-            return browseBacklogWithState(context, setBrowseOpen, browseAction)
-          })
-        },
+        run: () => run(browseBacklog),
+      },
+      {
+        id: "kodradev.backlog.panel",
+        title: "Show backlog panel",
+        description: "Reopen the backlog panel in this subagent session",
+        group: "Backlog",
+        palette: true,
+        enabled: () => subagentSession() !== undefined,
+        run: () => { props.context.ui.panel.open(BACKLOG_PANEL) },
       },
       {
         id: "kodradev.backlog.add",
@@ -1114,6 +1275,15 @@ function Commands(props: { context: Plugin.Context }) {
         run: () => run(browseSessions),
       },
       {
+        id: "kodradev.backlog.export",
+        title: "Export backlog to Markdown",
+        description: "Write the selected backlog to .opencode/backlog-exports/ in this project",
+        group: "Backlog",
+        palette: true,
+        slash: { name: "backlog-export" },
+        run: () => run(exportSelectedBacklog),
+      },
+      {
         id: "kodradev.backlog.scope",
         title: "Choose backlog scope for this session",
         group: "Backlog",
@@ -1134,73 +1304,17 @@ function Commands(props: { context: Plugin.Context }) {
       },
     ],
   }))
-  props.context.keymap.layer(() => ({
-    mode: "modal",
-    enabled: browseOpen,
-    priority: 100,
-    commands: [
-      {
-        bind: "n",
-        title: "New backlog task",
-        group: "Backlog",
-        run() {
-          setBrowseOpen(false)
-          return run(addBacklogItem, browseContext() ?? props.context)
-        },
-      },
-      {
-        bind: "p",
-        title: "Purge backlog category",
-        group: "Backlog",
-        run() {
-          setBrowseOpen(false)
-          return run(purgeBacklogCategory, browseContext() ?? props.context)
-        },
-      },
-      {
-        bind: "c",
-        title: "Change selected task category",
-        group: "Backlog",
-        run() {
-          setBrowseAction("status")
-          props.context.keymap.dispatch("dialog.select.submit")
-        },
-      },
-      {
-        bind: "r",
-        title: "Reorder selected task",
-        group: "Backlog",
-        run() {
-          setBrowseAction("reorder")
-          props.context.keymap.dispatch("dialog.select.submit")
-        },
-      },
-      {
-        bind: "d",
-        title: "Delete selected task",
-        group: "Backlog",
-        run() {
-          setBrowseAction("delete")
-          props.context.keymap.dispatch("dialog.select.submit")
-        },
-      },
-      {
-        bind: "e",
-        title: "Edit selected task",
-        group: "Backlog",
-        run() {
-          setBrowseAction("edit")
-          props.context.keymap.dispatch("dialog.select.submit")
-        },
-      },
-    ],
-  }))
   return null
 }
 
 export default Plugin.define({
   id: "kodradev.backlog.tui",
   setup(context) {
+    const [store, update] = context.storage.store<Preferences>("preferences", {
+      initial: { previewLimit: PREVIEW_LIMIT_DEFAULT, collapsed: [] },
+    })
+    preferences = store as Preferences
+    updatePreferences = update
     const releaseCommands = context.ui.slot({
       append: "app",
       render: () => <Commands context={context} />,
