@@ -54,6 +54,10 @@ export const SessionBacklog = Rpc.define({
       },
       output, errors,
     },
+    export: {
+      input: { type: "object", properties: { sessionID: session, historyBoardID: board }, required: ["sessionID"], additionalProperties: false },
+      output, errors,
+    },
     sessions: {
       input: { type: "object", properties: { offset, limit: page }, additionalProperties: false },
       output, errors,

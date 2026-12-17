@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
-import { basename, resolve } from "node:path"
+import { mkdir, writeFile } from "node:fs/promises"
+import { basename, join, resolve } from "node:path"
 import { Plugin } from "@opencode/plugin"
 import {
   CATEGORY_COLORS,
@@ -26,7 +27,7 @@ import {
   record,
   requiredString,
 } from "./input.js"
-import { LIMITS, MAINTENANCE_INTERVAL, pageInteger, SessionStore, type PageOptions, type SessionScope } from "./session-store.js"
+import { LIMITS, MAINTENANCE_INTERVAL, pageInteger, SessionStore, type PageOptions, type SessionScope, type Snapshot } from "./session-store.js"
 import { LIGHTWEIGHT_NOTES_MAX, parseBacklogSettings, type BacklogSettings } from "./settings.js"
 import { SessionBacklog } from "./session-rpc.js"
 import { registerWorkflowSkill } from "./workflow-skill.js"
@@ -98,6 +99,31 @@ function listOptions(input: Record<string, unknown>, activeByDefault = false): P
     ...(input.balanced === undefined ? {} : { balanced: input.balanced as boolean }),
     activeOnly: input.activeOnly === undefined ? activeByDefault : input.activeOnly as boolean,
   }
+}
+
+function markdownLine(value: string): string {
+  return value.replace(/\r?\n/g, " ").trim()
+}
+
+function backlogMarkdown(title: string, snapshot: Snapshot, exportedAt: Date): string {
+  const { categories, items } = snapshot.backlog
+  const lines = [
+    `# ${markdownLine(title)}`,
+    "",
+    `Exported ${exportedAt.toISOString()} · ${snapshot.mode} backlog · ${items.length} ${items.length === 1 ? "task" : "tasks"}`,
+  ]
+  for (const category of categories) {
+    const tasks = items.filter((item) => item.status === category.id)
+    lines.push("", `## ${markdownLine(category.title)} (${tasks.length})`, "")
+    if (tasks.length === 0) { lines.push("_No tasks_"); continue }
+    const finished = category.id === "done" || category.id === "cancelled"
+    for (const task of tasks) {
+      const updated = snapshot.updatedAt?.[task.id]
+      lines.push(`- [${finished ? "x" : " "}] ${markdownLine(task.title)}${updated ? ` _(updated ${new Date(updated).toISOString().slice(0, 10)})_` : ""}`)
+      for (const note of task.notes?.split(/\r?\n/) ?? []) lines.push(`  ${note}`.trimEnd())
+    }
+  }
+  return `${lines.join("\n")}\n`
 }
 
 const idInput = {
@@ -195,6 +221,22 @@ export default Plugin.define({
             return snapshot
           } catch (error) { return call.error("failed", error instanceof Error ? error.message : "Could not update the session backlog", {}) }
         },
+        export: async (input, call) => {
+          try {
+            const values = record(input)
+            const scope = await sessionScope(context, requiredString(values, "sessionID"))
+            const boardID = await readBoard(values)
+            const snapshot = store.read(boardID)
+            const exportedAt = new Date()
+            const directory = join(scope.directory, ".opencode", "backlog-exports")
+            const stamp = exportedAt.toISOString().replace(/[:.]/g, "-")
+            const path = join(directory, `${boardID.startsWith("project:") ? "project" : "session"}-${stamp}.md`)
+            const title = boardID === scope.boardID ? scope.title : `Stored backlog ${boardID}`
+            await mkdir(directory, { recursive: true })
+            await writeFile(path, backlogMarkdown(title, snapshot, exportedAt), { encoding: "utf8", flag: "wx" })
+            return { path, tasks: snapshot.backlog.items.length }
+          } catch (error) { return call.error("failed", error instanceof Error ? error.message : "Could not export the backlog", {}) }
+        },
         sessions: async (input, call) => {
           try {
             const values = record(input)
@@ -287,7 +329,8 @@ export default Plugin.define({
         options: { codemode: false },
         execute: async (input, toolContext) => {
           const scope = await sessionScope(context, toolContext.sessionID)
-          const page = store.list(scope.boardID, listOptions(record(input), true))
+          // Timestamps serve the UI; omit them to keep agent responses small.
+          const { updatedAt: _updatedAt, ...page } = store.list(scope.boardID, listOptions(record(input), true))
           return {
             content: JSON.stringify({ sessionID: toolContext.sessionID, notesArePreviews: record(input).includeNotes === true, ...page }),
           }

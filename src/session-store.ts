@@ -40,6 +40,8 @@ export interface Snapshot {
   mode: ScopeMode
   revision: number
   backlog: Backlog
+  /** Last content change (title, notes, or status) per task ID, in epoch milliseconds. Kept outside items so replace round-trips stay unchanged. */
+  updatedAt?: Record<string, number>
 }
 
 export interface PageOptions {
@@ -60,6 +62,8 @@ export interface BacklogPage {
   categories: readonly Category[]
   counts: Record<string, number>
   items: readonly BacklogItem[]
+  /** Last content change per listed task ID, in epoch milliseconds. */
+  updatedAt: Record<string, number>
   total: number
   offset: number
   limit: number
@@ -396,7 +400,17 @@ export class SessionStore {
       JOIN categories c ON c.board_id = t.board_id AND c.id = t.status
       WHERE t.board_id = ? ORDER BY c.position, t.position
     `).all(boardID).map(itemFromRow)
-    return { boardID, mode, revision: session.revision, backlog: parseBacklog({ version: 2, categories, items }) }
+    return {
+      boardID, mode, revision: session.revision, backlog: parseBacklog({ version: 2, categories, items }),
+      updatedAt: this.updatedAt(boardID),
+    }
+  }
+
+  private updatedAt(boardID: string): Record<string, number> {
+    const rows = this.db.query<{ id: string; updatedAt: number }, [string]>(
+      "SELECT id, updated_at AS updatedAt FROM tasks WHERE board_id = ?",
+    ).all(boardID)
+    return Object.fromEntries(rows.map(({ id, updatedAt }) => [id, updatedAt]))
   }
 
   read(boardID: string): Snapshot {
@@ -522,7 +536,9 @@ export class SessionStore {
             JOIN categories c ON c.board_id = t.board_id AND c.id = t.status
             WHERE ${condition} ORDER BY c.position, t.position LIMIT ? OFFSET ?
           `).all(...params, limit, offset).map(itemFromRow)
-      return { boardID, mode, revision: session?.revision ?? 0, categories, counts, items, total, offset, limit }
+      const listed = new Set(items.map(({ id }) => id))
+      const updatedAt = Object.fromEntries(Object.entries(this.updatedAt(boardID)).filter(([id]) => listed.has(id)))
+      return { boardID, mode, revision: session?.revision ?? 0, categories, counts, items, updatedAt, total, offset, limit }
     })()
   }
 

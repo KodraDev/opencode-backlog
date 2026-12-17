@@ -55,6 +55,11 @@ export async function listBacklog(access: BacklogAccess, options: PageOptions = 
   return page
 }
 
+export async function exportBacklog(access: BacklogAccess): Promise<{ path: string; tasks: number }> {
+  return await access.client.export({ sessionID: access.sessionID, ...(access.historyBoardID === undefined ? {} : { historyBoardID: access.historyBoardID }) },
+    { location: { directory: access.directory } }) as { path: string; tasks: number }
+}
+
 export async function listSessions(access: BacklogAccess, offset: number): Promise<{ items: StoredSession[]; total: number }> {
   return await access.client.sessions({ offset, limit: 20 }, { location: { directory: access.directory } }) as { items: StoredSession[]; total: number }
 }
