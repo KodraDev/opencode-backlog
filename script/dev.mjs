@@ -1,8 +1,19 @@
-import { watch } from "node:fs"
+import { utimesSync, watch } from "node:fs"
 import { spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
+// OpenCode watches the local plugin wrappers, not dist/. Touching them after a
+// successful build makes OpenCode reload the plugin; the wrappers cache-bust dist.
+const wrappers = ["index.js", "tui.js"].map((file) => new URL(`../.opencode/plugins/kodradev-backlog-dev/${file}`, import.meta.url))
+
+function touchWrappers() {
+  const now = new Date()
+  for (const wrapper of wrappers) {
+    try { utimesSync(wrapper, now, now) }
+    catch (error) { console.error(`Could not touch ${fileURLToPath(wrapper)}`, error) }
+  }
+}
 let timer
 let building = false
 let pending = false
@@ -17,6 +28,7 @@ function build() {
   child.on("exit", (code) => {
     building = false
     if (code !== 0) console.error("Build failed; fix the source before reloading OpenCode.")
+    else if (!pending) touchWrappers()
     if (pending) { pending = false; build() }
   })
 }
