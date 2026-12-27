@@ -1,11 +1,18 @@
 # KodraDev OpenCode Backlog
 
-A persistent task backlog for [OpenCode](https://opencode.ai) V2. Agents track their work with built-in tools, and you see and edit the same tasks in a live sidebar.
+A persistent task backlog for [OpenCode](https://opencode.ai) V2. Agents track their work with built-in tools, and you see and edit the same tasks in the terminal UI and in OpenCode Desktop.
+
+**OpenCode Desktop**
+
+![Backlog panel next to a session in OpenCode Desktop](https://raw.githubusercontent.com/KodraDev/opencode-backlog/main/docs/images/desktop-panel.png)
+
+**Terminal UI**
 
 ![Backlog sidebar in the OpenCode TUI](https://raw.githubusercontent.com/KodraDev/opencode-backlog/main/docs/images/opencode-backlog.jpg)
 
 - **Agent tools** to add, move, and update tasks, plus a bundled workflow skill. No `AGENTS.md` setup needed.
 - **Live sidebar** in the terminal UI, and a panel in subagent sessions.
+- **Desktop panel** in OpenCode Desktop, with drag and drop.
 - **Session or project scope**: one backlog per session, or one shared by every session in the project.
 - **SQLite storage** on the OpenCode server, with automatic cleanup of old finished work.
 
@@ -15,7 +22,7 @@ A persistent task backlog for [OpenCode](https://opencode.ai) V2. Agents track t
 opencode plugin add kodradev-opencode-backlog@latest
 ```
 
-That's it: one package loads both the agent tools and the TUI sidebar. Requires OpenCode **2.6.3** or newer.
+That's it: one package loads the agent tools, the TUI sidebar, and the Desktop panel. Requires OpenCode **2.6.7** or newer.
 
 <details>
 <summary>Manual configuration</summary>
@@ -31,7 +38,7 @@ Add the package to `~/.config/opencode/opencode.jsonc` (or a project's `opencode
 }
 ```
 
-To use the agent tools in OpenCode Desktop, configure the plugin in the **global** config. If you used the original `opencode-backlog`, remove it to avoid two sidebars.
+To use the plugin in OpenCode Desktop, configure the plugin in the **global** config. If you used the original `opencode-backlog`, remove it to avoid two sidebars.
 
 </details>
 
@@ -118,7 +125,24 @@ Deleting tasks and purging categories always ask for confirmation.
 
 ## OpenCode Desktop
 
-The agent tools work in Desktop, since they run on the OpenCode server. The sidebar, panel, and commands are terminal-only; Desktop has no backlog UI.
+Desktop shows the same backlog in a side panel, updated live as the agent works. Open it from the task counter above the composer, or with `/session-tasks`.
+
+- Click a task to read its notes, and right-click it to edit, move, or delete it.
+- Drag tasks to reorder them or change their category. Right-click a category to rename, recolor, or move it.
+- Search filters by title, notes, and ID.
+- The scope menu switches between the session and project backlogs. The `...` menu has stored backlogs (read-only), Markdown export, and task detail.
+
+![Task menu in the Desktop panel, light theme](https://raw.githubusercontent.com/KodraDev/opencode-backlog/main/docs/images/desktop-task-menu.png)
+
+![Editing a task in OpenCode Desktop](https://raw.githubusercontent.com/KodraDev/opencode-backlog/main/docs/images/desktop-edit-task.png)
+
+| Command | Purpose |
+| --- | --- |
+| `/session-tasks` | Open the backlog panel |
+| `/session-task-add` | Add a task |
+| `/backlog-export` | Export the backlog to Markdown |
+
+Desktop asks for approval the first time it loads the panel, and again after each update. The task counter can be hidden in the plugin's settings. Storage cleanup, retention, and the default scope are only in the terminal UI.
 
 ## Scope
 
@@ -203,7 +227,7 @@ pnpm install --frozen-lockfile --ignore-scripts
 pnpm run dev
 ```
 
-`pnpm run dev` rebuilds `dist/` when `src/` or `skills/` change, then touches the local wrappers in `.opencode/plugins/kodradev-backlog-dev/` so OpenCode reloads them. Changes to modules imported by the entry files (for example `backlog.ts`) may still need an OpenCode restart.
+`pnpm run dev` rebuilds `dist/` when `src/`, `gui/`, or `skills/` change, then touches the local wrappers in `.opencode/plugins/kodradev-backlog-dev/` so OpenCode reloads them. Changes to modules imported by the entry files (for example `backlog.ts`) may still need an OpenCode restart.
 
 Opening OpenCode in this repository loads the development build with its own database, `.opencode/backlog-dev.sqlite`; your real backlog is untouched.
 
@@ -211,6 +235,8 @@ Opening OpenCode in this repository loads the development build with its own dat
 | --- | --- |
 | `pnpm run typecheck:src` | Type-check the source |
 | `pnpm run build` | Build `dist/` |
+
+Desktop compiles the files in `gui/` itself; the build only copies them, with `src/backlog.ts`, to `dist/gui`. To try them without the approval prompt, run `opencode-desktop --plugin-dir <path to dist/gui>`.
 
 ## License
 

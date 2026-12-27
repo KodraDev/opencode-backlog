@@ -38,8 +38,8 @@ function changed() {
   timer = setTimeout(build, 250)
 }
 
-for (const directory of ["src/", "skills/"]) {
+for (const directory of ["src/", "gui/", "skills/"]) {
   watch(new URL(`../${directory}`, import.meta.url), { recursive: true }, changed)
 }
-console.log("Watching src/ and skills/. Ctrl+C stops development builds.")
+console.log("Watching src/, gui/, and skills/. Ctrl+C stops development builds.")
 build()

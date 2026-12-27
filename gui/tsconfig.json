@@ -1,0 +1,8 @@
+{
+  "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true,
+    // The build copies src/backlog.ts beside these files, so "./backlog" resolves in both places.
+    "rootDirs": [".", "../src"]
+  }
+}

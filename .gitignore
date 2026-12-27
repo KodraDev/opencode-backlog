@@ -8,3 +8,4 @@ BACKLOG.json
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+.opencode/plugins/kodradev-backlog-dev/gui/

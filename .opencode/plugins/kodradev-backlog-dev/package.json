@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./index.js",
-    "./tui": "./tui.js"
+    "./tui": "./tui.js",
+    "./gui-experimental": "./gui/plugin.toml"
   }
 }

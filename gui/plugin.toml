@@ -1,0 +1,17 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "kodradev-backlog"
+name = "Backlog"
+# The build writes the version in package.json here.
+version = "0.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "The session or project backlog in a side panel, kept in sync with the agent"
+capabilities = ["server-rpc"]
+homepage = "https://github.com/KodraDev/opencode-backlog"
+license = "MIT"
+
+[[stores]]
+name = "collapsed"
+
+[[stores]]
+name = "show-pill"

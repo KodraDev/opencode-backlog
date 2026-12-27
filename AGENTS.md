@@ -11,6 +11,8 @@ without explicit user authorization.
 - `src/index.ts`: agent tools, automatic scope resolution, and server RPC.
 - `src/session-rpc.ts`: shared portable RPC contract; do not import server storage here.
 - `src/ui-client.ts` and `src/tui.tsx`: TUI RPC client, sidebar, and dialogs.
+- `gui/`: OpenCode Desktop panel, compiled by Desktop from source; it talks to the server only through the RPC contract.
+- `script/build-gui.mjs`: copies `gui/` and `src/backlog.ts` to `dist/gui` and to the development wrapper.
 - `src/workflow-skill.ts` and `skills/kodradev-backlog/SKILL.md`: bundled workflow skill and minimal model-context reminder.
 - `.opencode/plugins/kodradev-backlog-dev/`: repository-local development wrappers; other projects use global npm.
 - `.opencode/backlog-dev.sqlite`: isolated development database, ignored by Git; never share or migrate production data into it implicitly.
